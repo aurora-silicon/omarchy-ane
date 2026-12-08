@@ -883,68 +883,41 @@ void __ane_read(struct ane_nn *nn, void *to, const uint32_t idx)
 }
 
 // clang-format off
-void ane_tile(void *data, void *tile, const uint64_t N, const uint64_t C,
-	      const uint64_t H, const uint64_t W, const uint64_t P,
-	      const uint64_t R)
+/* Plane and row strides are in bytes, independent of each other. */
+static void copy_tile(void *data, void *tile, uint64_t n, uint64_t c,
+                      uint64_t h, uint64_t w, uint64_t plane, uint64_t row,
+                      int pack)
 {
-	const uint64_t new_H = P / R;
-	const uint64_t new_W = R / sizeof(uint16_t);
-	const uint64_t stride = W * sizeof(uint16_t);
+	uint8_t *dense = data, *surface = tile;
+	const uint64_t width = w * sizeof(uint16_t);
+	const uint64_t planes = n * c;
 
-	const uint64_t C0 = C * H * W;
-	const uint64_t C1 = C * new_H * new_W;
-	const uint64_t H0 = H * W;
-	const uint64_t H1 = new_H * new_W;
-
-	if ((new_H == H) && (new_W == W)) {
-		memcpy(tile, data, N * C * P);
+	if (width == row && h * row == plane) {
+		memcpy(pack ? surface : dense, pack ? dense : surface, planes * plane);
 		return;
 	}
+	if (pack)
+		memset(surface, 0, planes * plane);
+	for (uint64_t i = 0; i < planes; i++) {
+		for (uint64_t y = 0; y < h; y++) {
+			uint8_t *physical = surface + i * plane + y * row;
 
-	memset(tile, 0, N * C * P);
-
-	for (uint64_t n = 0; n < N; n++) {
-		for (uint64_t c = 0; c < C; c++) {
-			for (uint64_t h = 0; h < H; h++) {
-				void *src = ((void *)(data)) + ((n * C0 + c * H0 + h * W) * sizeof(uint16_t));
-				void *dst = ((void *)(tile)) + ((n * C1 + c * H1 + h * new_W) * sizeof(uint16_t));
-				memcpy(dst, src, stride);
-			}
+			memcpy(pack ? physical : dense, pack ? dense : physical, width);
+			dense += width;
 		}
 	}
-	return;
 }
 
-void ane_untile(void *data, void *tile, const uint64_t N, const uint64_t C,
-		const uint64_t H, const uint64_t W, const uint64_t P,
-		const uint64_t R)
+void ane_tile(void *data, void *tile, uint64_t n, uint64_t c, uint64_t h,
+              uint64_t w, uint64_t plane, uint64_t row)
 {
-	const uint64_t new_H = P / R;
-	const uint64_t new_W = R / sizeof(uint16_t);
-	const uint64_t stride = W * sizeof(uint16_t);
+	copy_tile(data, tile, n, c, h, w, plane, row, 1);
+}
 
-	const uint64_t C0 = C * H * W;
-	const uint64_t C1 = C * new_H * new_W;
-	const uint64_t H0 = H * W;
-	const uint64_t H1 = new_H * new_W;
-
-	if ((new_H == H) && (new_W == W)) {
-		memcpy(data, tile, N * C * H * W * sizeof(uint16_t));
-		return;
-	}
-
-	memset(data, 0, N * C * H * W * sizeof(uint16_t));
-
-	for (uint64_t n = 0; n < N; n++) {
-		for (uint64_t c = 0; c < C; c++) {
-			for (uint64_t h = 0; h < H; h++) {
-				void *src = ((void *)(tile)) + ((n * C1 + c * H1 + h * new_W) * sizeof(uint16_t));
-				void *dst = ((void *)(data)) + ((n * C0 + c * H0 + h * W) * sizeof(uint16_t));
-				memcpy(dst, src, stride);
-			}
-		}
-	}
-	return;
+void ane_untile(void *data, void *tile, uint64_t n, uint64_t c, uint64_t h,
+                uint64_t w, uint64_t plane, uint64_t row)
+{
+	copy_tile(data, tile, n, c, h, w, plane, row, 0);
 }
 
 void ane_set_oracle_nchw(struct ane_nn *nn, uint32_t ch, const uint64_t nchw[6])
@@ -958,52 +931,41 @@ void ane_set_oracle_nchw(struct ane_nn *nn, uint32_t ch, const uint64_t nchw[6])
 }
 // clang-format on
 
-/* ane_tile/ane_untile write and read the whole header geometry of a channel;
- * refuse one whose span runs past the channel's mapping. */
-static int tile_fits(struct ane_nn *nn, const int bdx)
+static int transfer_tile(struct ane_nn *nn, void *dense, uint32_t idx, int pack)
 {
-	const struct anec *anec = to_anec(nn);
-	uint64_t geometry[6];
-	uint64_t span;
+	uint32_t channel;
+	uint64_t capacity, geometry[6], span;
+	void *map;
 
-	for (int i = 0; i < 6; i++)
-		geometry[i] = anec->nchw[bdx][i];
+	if (!nn || !dense)
+		return -EINVAL;
+	if (nn->m2) {
+		if (ane_m2_tensor_port(nn, pack, idx, &channel, &map, &capacity))
+			return -EINVAL;
+	} else {
+		if (idx >= TILE_COUNT || idx >= (pack ? ane_src_count(nn) : ane_dst_count(nn)))
+			return -EINVAL;
+		channel = pack ? src_bdx(nn, idx) : dst_bdx(nn, idx);
+		if (channel >= TILE_COUNT)
+			return -EINVAL;
+		map = nn->chans[channel].map;
+		capacity = nn->chans[channel].size;
+	}
+	memcpy(geometry, nn->anec.nchw[channel], sizeof(geometry));
 	span = ane_bind_tile_span(geometry);
-	if (span <= nn->chans[bdx].size)
-		return 1;
-	ane_err("channel %d geometry spans %llu bytes past its %llu-byte "
-		"mapping; refusing the transfer\n",
-		bdx, (unsigned long long)span,
-		(unsigned long long)nn->chans[bdx].size);
+	if (!map || !span || span == UINT64_MAX || span > capacity)
+		return -EINVAL;
+	copy_tile(dense, map, geometry[0], geometry[1], geometry[2], geometry[3],
+		  geometry[4], geometry[5], pack);
 	return 0;
 }
 
 int __ane_tile_send(struct ane_nn *nn, void *from, const uint32_t idx)
 {
-	const struct anec *anec = to_anec(nn);
-	int bdx;
-
-	INDEX_CHECK(ane_src_count(nn), idx, -EINVAL);
-	bdx = src_bdx(nn, idx);
-	if (!tile_fits(nn, bdx))
-		return -EINVAL;
-	ane_tile(from, nn->chans[bdx].map, anec->nchw[bdx][0],
-		 anec->nchw[bdx][1], anec->nchw[bdx][2], anec->nchw[bdx][3],
-		 anec->nchw[bdx][4], anec->nchw[bdx][5]);
-	return 0;
+	return transfer_tile(nn, from, idx, 1);
 }
 
 int __ane_tile_read(struct ane_nn *nn, void *to, const uint32_t idx)
 {
-	const struct anec *anec = to_anec(nn);
-	int bdx;
-
-	INDEX_CHECK(ane_dst_count(nn), idx, -EINVAL);
-	bdx = dst_bdx(nn, idx);
-	if (!tile_fits(nn, bdx))
-		return -EINVAL;
-	ane_untile(to, nn->chans[bdx].map, anec->nchw[bdx][0],
-		   anec->nchw[bdx][1], anec->nchw[bdx][2], anec->nchw[bdx][3],
-		   anec->nchw[bdx][4], anec->nchw[bdx][5]);
-	return 0;
+	return transfer_tile(nn, to, idx, 0);
 }

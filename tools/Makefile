@@ -40,12 +40,14 @@ test_ane_timing: test_ane_timing.c ane_timing.h
 # and linked against the fake DRM node in test_libane_ioctl.c.
 LIBANE_SRC = ../libane/ane.c ../libane/ane_m2.c ../libane/ane_sha256.c
 
-test_libane_ioctl: test_libane_ioctl.c $(LIBANE_SRC) ../libane/ane.h \
+BIND_TEST_SRC = ../bindings/python/dylib/libane_python.c ../libane/ane_fallback.c
+
+test_libane_ioctl: test_libane_ioctl.c $(BIND_TEST_SRC) $(LIBANE_SRC) ../libane/ane.h \
 	../libane/ane_m2.h ../libane/ane_bind.h ../libane/ane_f16.h \
 	../ane/src/uapi/drm/ane_accel.h
 	$(CC) $(CFLAGS) -I/usr/include/libdrm -ftrivial-auto-var-init=pattern \
 		-Wl,--wrap=open,--wrap=ioctl,--wrap=mmap \
-		-o $@ test_libane_ioctl.c $(LIBANE_SRC) -lm
+		-o $@ test_libane_ioctl.c $(BIND_TEST_SRC) $(LIBANE_SRC) -lm
 
 # ane_stats host unit test: pure host compile of the shared header
 # (counters + ring + torn-read + union rule + stats=0 path) plus the

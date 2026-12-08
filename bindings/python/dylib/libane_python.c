@@ -30,23 +30,41 @@ int pyane_free(struct ane_nn *nn)
 int pyane_bind_load(struct ane_nn *nn, const unsigned int *src,
 		    const unsigned int *dst)
 {
-	const uint32_t counts[2] = { nn ? nn->anec.src_count : 0,
-				     nn ? nn->anec.dst_count : 0 };
+	const uint32_t counts[2] = { nn ? ane_src_count(nn) : 0,
+				     nn ? ane_dst_count(nn) : 0 };
 	const unsigned int *maps[2] = { src, dst };
 	uint32_t i;
 	int role;
 
-	if (!nn)
+	if (!nn || !src || !dst)
 		return -1;
-	for (role = 0; role < 2; role++)
-		for (i = 0; i < counts[role]; i++)
-			if (maps[role][i] < 4 || maps[role][i] >= TILE_COUNT ||
-			    !nn->anec.tiles[maps[role][i]])
+	for (role = 0; role < 2; role++) {
+		const uint8_t *bound = role ? nn->bind.dst : nn->bind.src;
+		uint32_t seen = 0;
+
+		if (counts[role] > TILE_COUNT)
+			return -1;
+		for (i = 0; i < counts[role]; i++) {
+			uint32_t ch = maps[role][i];
+
+			if (ch >= TILE_COUNT || (!nn->m2 && (ch < 4 || !nn->anec.tiles[ch])))
 				return -1;
-	for (i = 0; i < TILE_COUNT; i++) {
-		nn->bind.src[i] = (uint8_t)src[i];
-		nn->bind.dst[i] = (uint8_t)dst[i];
+			if (nn->m2) {
+				/* Only permute channels already loaded in this direction. */
+				uint32_t j;
+
+				for (j = 0; j < counts[role] && bound[j] != ch; j++)
+					;
+				if (j == counts[role] || (seen & (1u << ch)))
+					return -1;
+				seen |= 1u << ch;
+			}
+		}
 	}
+	for (i = 0; i < counts[0]; i++)
+		nn->bind.src[i] = (uint8_t)src[i];
+	for (i = 0; i < counts[1]; i++)
+		nn->bind.dst[i] = (uint8_t)dst[i];
 	return 0;
 }
 
