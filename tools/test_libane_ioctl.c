@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -383,6 +384,8 @@ static int fake_prog_lookup(struct drm_ane_prog_lookup *a)
 	return 0;
 }
 
+static uint8_t *executed_tile[TILE_COUNT];
+
 static int fake_exec(const struct drm_ane_exec *a)
 {
 	const struct drm_ane_exec_io *io = (const void *)(uintptr_t)a->io_ptr;
@@ -395,6 +398,8 @@ static int fake_exec(const struct drm_ane_exec *a)
 		return refuse("drm_ane_exec.count", a->count);
 	}
 	for (i = 0; i < a->count; i++) {
+		if (io[i].buffer_id < TILE_COUNT && io[i].bo_handle <= MAX_BOS)
+			executed_tile[io[i].buffer_id] = bo_map[io[i].bo_handle];
 		if (io[i].flags) {
 			return refuse("drm_ane_exec_io.flags", io[i].flags);
 		}
@@ -1194,6 +1199,146 @@ static void run_caps(void)
 	n_fake_fds = 0;
 }
 
+int pyane_bind_load(struct ane_nn *nn, const unsigned int *src,
+		    const unsigned int *dst);
+
+/* Odd strides and unaligned buffers exercise the overlapping word copies and
+ * their neighbours in the general path. Check the entire destination so row
+ * padding cannot overwrite the next plane or the trailing canary. */
+static int short_rows_match(void)
+{
+	uint8_t surface[256], dense[256], expected[256];
+
+	for (size_t i = 0; i < sizeof(surface); i++)
+		surface[i] = (uint8_t)(i * 37 + i / 7);
+	for (unsigned w = 3; w <= 9; w++) {
+		unsigned width = 2 * w, row = width + 3, plane = 2 * row + 1;
+
+		memset(dense, 0xa7, sizeof(dense));
+		memset(expected, 0xa7, sizeof(expected));
+		for (unsigned i = 0; i < 4; i++)
+			for (unsigned y = 0; y < 2; y++)
+				memcpy(expected + 3 + (2 * i + y) * width,
+				       surface + 1 + i * plane + y * row, width);
+		ane_untile(dense + 3, surface + 1, 2, 2, 2, w, plane, row);
+		if (memcmp(dense, expected, sizeof(dense)))
+			return 0;
+	}
+	return 1;
+}
+
+/* Exercise semantic ports through the public API. The fake's model has
+ * two inputs and one output. Distinct values check the direction and index. */
+static void run_dense_ports(const char *path, int abi)
+{
+	const uint64_t layout[6] = { 1, 2, 2, 3, 16, 10 };
+	uint16_t values[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+	uint16_t dense[12] = { 0 };
+	uint8_t expected[32] = { 0 };
+	struct ane_nn *nn;
+	unsigned int inputs[TILE_COUNT] = { 6, 5 }, outputs[TILE_COUNT] = { 4 };
+	uint8_t *out, *second;
+	uint64_t oversized[6] = { 1, 1, 1, 1, 0, 2 };
+	int ok = 0;
+
+	abi_major = abi;
+	nn = ane_init(path);
+	memset(executed_tile, 0, sizeof(executed_tile));
+	if (!nn || ane_exec(nn))
+		goto out;
+	out = nn->m2 ? executed_tile[4] : nn->chans[4].map;
+	second = nn->m2 ? executed_tile[6] : nn->chans[6].map;
+	if (!out || !second)
+		goto out;
+	for (unsigned c = 0; c < 2; c++)
+		for (unsigned h = 0; h < 2; h++)
+			memcpy(expected + c * 16 + h * 10, values + c * 6 + h * 3, 6);
+	ane_set_oracle_nchw(nn, 6, layout);
+	ane_set_oracle_nchw(nn, 4, layout);
+	memset(second, 0xaa, sizeof(expected));
+	if (__ane_tile_send(nn, values, 1) ||
+	    memcmp(second, expected, sizeof(expected)))
+		goto out;
+	memcpy(out, expected, sizeof(expected));
+	if (__ane_tile_read(nn, dense, 0) || memcmp(dense, values, sizeof(values)))
+		goto out;
+	if (pyane_bind_load(nn, inputs, outputs))
+		goto out;
+	memset(second, 0xaa, sizeof(expected));
+	if (__ane_tile_send(nn, values, 0) || memcmp(second, expected, sizeof(expected)))
+		goto out;
+	if (nn->m2) {
+		inputs[0] = 4;
+		if (!pyane_bind_load(nn, inputs, outputs) || nn->bind.src[0] != 6)
+			goto out;
+	}
+	oversized[4] = __ane_dst_size(nn, 0) + 2;
+	ane_set_oracle_nchw(nn, 4, oversized);
+	ok = __ane_tile_read(nn, dense, 0) == -EINVAL &&
+	     __ane_tile_read(nn, dense, 1) == -EINVAL;
+out:
+	if (nn)
+		ane_free(nn);
+	if (!ok)
+		failures++;
+	printf("  [%s] ABI %d: dense transfers, strides and role order\n",
+	       ok ? "ok" : "FAIL", abi);
+}
+
+/* The explicit table adds a second output to the fake's add fixture.
+ * Only port allocation and transfers run on this fake device. */
+static void run_two_outputs(const char *path)
+{
+	const struct ane_m2_port_spec ports[] = {
+		{ "a", 0, 5, 4, 32768 }, { "b", 0, 6, 6, 32768 },
+		{ "first", 1, 4, 5, 32768 }, { "second", 1, 7, 7, 16384 },
+	};
+	const uint64_t shape[] = { 1, 1, 1, 1, 2, 2 };
+	const unsigned int inputs[] = { 5, 6 }, outputs[] = { 7, 4 }, duplicate[] = { 4, 4 };
+	const uint32_t tile = 1;
+	uint16_t first = 12, second = 34, got[2] = { 0 };
+	char buffer[4096], name[64];
+	FILE *in = fopen(path, "rb"), *fixture = tmpfile();
+	struct ane_nn *nn = NULL;
+	size_t n;
+	int ok = 0;
+
+	if (!in || !fixture)
+		goto out;
+	while ((n = fread(buffer, 1, sizeof(buffer), in)))
+		if (fwrite(buffer, 1, n, fixture) != n)
+			goto out;
+	if (ferror(in) || fseek(fixture, offsetof(struct anec, tiles) + 7 * sizeof(tile), SEEK_SET) ||
+	    fwrite(&tile, sizeof(tile), 1, fixture) != 1 || fflush(fixture))
+		goto out;
+	snprintf(name, sizeof(name), "/proc/self/fd/%d", fileno(fixture));
+	abi_major = ANE_ABI_M2_MAJOR;
+	nn = ane_m2_init_ports(name, ports, 4, 0);
+	memset(executed_tile, 0, sizeof(executed_tile));
+	if (!nn || ane_src_count(nn) != 2 || ane_dst_count(nn) != 2 ||
+	    ane_exec(nn) || !executed_tile[4] || !executed_tile[7])
+		goto out;
+	ane_set_oracle_nchw(nn, 4, shape);
+	ane_set_oracle_nchw(nn, 7, shape);
+	memcpy(executed_tile[4], &first, sizeof(first));
+	memcpy(executed_tile[7], &second, sizeof(second));
+	if (pyane_bind_load(nn, inputs, outputs) || !pyane_bind_load(nn, inputs, duplicate))
+		goto out;
+	ok = __ane_dst_size(nn, 0) == 16384 && __ane_dst_size(nn, 1) == 32768 &&
+	     !__ane_tile_read(nn, &got[0], 0) && !__ane_tile_read(nn, &got[1], 1) &&
+	     got[0] == second && got[1] == first;
+out:
+	if (nn)
+		ane_free(nn);
+	if (in)
+		fclose(in);
+	if (fixture)
+		fclose(fixture);
+	if (!ok)
+		failures++;
+	printf("  [%s] ABI 2: reordered explicit outputs\n", ok ? "ok" : "FAIL");
+}
+
 int main(int argc, char **argv)
 {
 	const char *dir = argc > 1 ? argv[1] : "../fixtures/h14-anec";
@@ -1220,6 +1365,13 @@ int main(int argc, char **argv)
 	run_section_release(path);
 	run_sec_order(path);
 	run_prog_lookup(path);
+	if (!short_rows_match()) {
+		fprintf(stderr, "padded short-row unpack mismatch\n");
+		failures++;
+	}
+	run_dense_ports(path, ANE_ABI_MAJOR);
+	run_dense_ports(path, ANE_ABI_M2_MAJOR);
+	run_two_outputs(path);
 	printf(failures ? "IOCTL-CHECK FAIL\n" : "IOCTL-CHECK PASS\n");
 	return failures != 0;
 }

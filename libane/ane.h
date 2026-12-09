@@ -131,8 +131,26 @@ uint64_t ane_kernel_capacity(struct ane_nn *nn);
 int ane_bind_kernel(struct ane_nn *nn, const void *from, uint64_t size);
 
 #define to_anec(nn)	  (&nn->anec)
-#define ane_src_count(nn) (to_anec(nn)->src_count)
-#define ane_dst_count(nn) (to_anec(nn)->dst_count)
+/* ABI 2's header word at the ABI 1 output-count offset is a version.
+ * The loaded port table supplies the role counts on that backend. */
+static inline uint32_t ane_bound_count(const uint8_t channels[TILE_COUNT])
+{
+	uint32_t i = 0;
+
+	while (i < TILE_COUNT && channels[i] != UINT8_MAX)
+		i++;
+	return i;
+}
+
+static inline uint32_t ane_src_count(const struct ane_nn *nn)
+{
+	return nn->m2 ? ane_bound_count(nn->bind.src) : nn->anec.src_count;
+}
+
+static inline uint32_t ane_dst_count(const struct ane_nn *nn)
+{
+	return nn->m2 ? ane_bound_count(nn->bind.dst) : nn->anec.dst_count;
+}
 
 #define _LIBANE_SF(func, nn, idx, ...)                  \
 	({                                              \
@@ -156,6 +174,9 @@ void __ane_read(struct ane_nn *nn, void *to, const uint32_t idx);
  * converter. Out-of-range shifts are refused. */
 struct ane_nn *__ane_init_shift(const char *path, int dev_id,
 				uint32_t tile_shift);
+/* Transfer a dense fp16 tensor using the semantic port's NCHW byte
+ * strides on ABI 1 or 2. The caller supplies N*C*H*W fp16 elements.
+ * Missing geometry requires an oracle layout before the transfer. */
 int __ane_tile_send(struct ane_nn *nn, void *from, const uint32_t idx);
 int __ane_tile_read(struct ane_nn *nn, void *to, const uint32_t idx);
 #define ane_tile_send(nn, from, idx) _LIBANE_SF(__ane_tile_send, nn, idx, from)
