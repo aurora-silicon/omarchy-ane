@@ -896,6 +896,21 @@ static void copy_tile(void *data, void *tile, uint64_t n, uint64_t c,
 		memcpy(pack ? surface : dense, pack ? dense : surface, planes * plane);
 		return;
 	}
+	/* Avoid a variable-size memcpy for every short, padded row.
+	 * Both words lie inside the logical row, even when they overlap. */
+	if (!pack && width >= sizeof(uint64_t) && width <= 2 * sizeof(uint64_t)) {
+		for (uint64_t i = 0; i < planes; i++) {
+			for (uint64_t y = 0; y < h; y++) {
+				const uint8_t *src = surface + i * plane + y * row;
+
+				memcpy(dense, src, sizeof(uint64_t));
+				memcpy(dense + width - sizeof(uint64_t),
+				       src + width - sizeof(uint64_t), sizeof(uint64_t));
+				dense += width;
+			}
+		}
+		return;
+	}
 	if (pack)
 		memset(surface, 0, planes * plane);
 	for (uint64_t i = 0; i < planes; i++) {

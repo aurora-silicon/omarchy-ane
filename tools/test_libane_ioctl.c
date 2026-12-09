@@ -1202,6 +1202,31 @@ static void run_caps(void)
 int pyane_bind_load(struct ane_nn *nn, const unsigned int *src,
 		    const unsigned int *dst);
 
+/* Odd strides and unaligned buffers exercise the overlapping word copies and
+ * their neighbours in the general path. Check the entire destination so row
+ * padding cannot overwrite the next plane or the trailing canary. */
+static int short_rows_match(void)
+{
+	uint8_t surface[256], dense[256], expected[256];
+
+	for (size_t i = 0; i < sizeof(surface); i++)
+		surface[i] = (uint8_t)(i * 37 + i / 7);
+	for (unsigned w = 3; w <= 9; w++) {
+		unsigned width = 2 * w, row = width + 3, plane = 2 * row + 1;
+
+		memset(dense, 0xa7, sizeof(dense));
+		memset(expected, 0xa7, sizeof(expected));
+		for (unsigned i = 0; i < 4; i++)
+			for (unsigned y = 0; y < 2; y++)
+				memcpy(expected + 3 + (2 * i + y) * width,
+				       surface + 1 + i * plane + y * row, width);
+		ane_untile(dense + 3, surface + 1, 2, 2, 2, w, plane, row);
+		if (memcmp(dense, expected, sizeof(dense)))
+			return 0;
+	}
+	return 1;
+}
+
 /* Exercise semantic ports through the public API. The fake's model has
  * two inputs and one output. Distinct values check the direction and index. */
 static void run_dense_ports(const char *path, int abi)
@@ -1340,6 +1365,10 @@ int main(int argc, char **argv)
 	run_section_release(path);
 	run_sec_order(path);
 	run_prog_lookup(path);
+	if (!short_rows_match()) {
+		fprintf(stderr, "padded short-row unpack mismatch\n");
+		failures++;
+	}
 	run_dense_ports(path, ANE_ABI_MAJOR);
 	run_dense_ports(path, ANE_ABI_M2_MAJOR);
 	run_two_outputs(path);
