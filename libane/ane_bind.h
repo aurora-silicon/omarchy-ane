@@ -264,26 +264,26 @@ static inline int ane_bind_init(const struct anec *anec, const void *stream,
 	return 1;
 }
 
-/* The last byte offset (exclusive) ane_tile/ane_untile touch in a channel for
- * one fp16 header geometry: N * C * plane on the dense fast path and for the
- * memset, else the end of the last row they copy. UINT64_MAX when the
- * geometry cannot be tiled at all (rows narrower than W fp16 elements --
- * e.g. a 1-byte bool surface, which only raw consumers may move). */
+/* Full byte span of an fp16 NCHW tile. Zero denotes absent geometry. */
 static inline uint64_t ane_bind_tile_span(const uint64_t nchw[6])
 {
 	const uint64_t n = nchw[0], c = nchw[1], h = nchw[2], w = nchw[3];
 	const uint64_t plane = nchw[4], row = nchw[5];
-	uint64_t rows, cols, last;
+	uint64_t planes, padded, width, plane_end;
 
 	if (!n || !c || !h || !w)
 		return 0;
-	if (row < w * sizeof(uint16_t))
+	if (__builtin_mul_overflow(w, sizeof(uint16_t), &width) || width > row ||
+	    __builtin_mul_overflow(h - 1, row, &plane_end) ||
+	    __builtin_add_overflow(plane_end, width, &plane_end) ||
+	    __builtin_mul_overflow(n, c, &planes) ||
+	    __builtin_mul_overflow(planes, plane, &padded))
 		return UINT64_MAX;
-	rows = plane / row;
-	cols = row / sizeof(uint16_t);
-	last = (((n - 1) * c + (c - 1)) * rows * cols + (h - 1) * cols + w) *
-	       sizeof(uint16_t);
-	return last > n * c * plane ? last : n * c * plane;
+	/* The final row can end before its stride. For a single plane,
+	 * that stride in the channel dimension is never taken. */
+	if (planes == 1)
+		return padded > plane_end ? padded : plane_end;
+	return plane >= plane_end ? padded : UINT64_MAX;
 }
 
 /* Find a surface channel the engine would overrun: a live source-1 or

@@ -2210,6 +2210,7 @@ int ane_m2_open(struct ane_nn *nn, const char *path,
 	uint64_t size = 0;
 	uint32_t i;
 	uint32_t order[ANE_M2_SEC_COUNT];
+	uint32_t inputs = 0, outputs = 0;
 	uint32_t tmp;
 	uint8_t digest[ANE_SHA256_LEN];
 	int found = 0;
@@ -2359,6 +2360,17 @@ int ane_m2_open(struct ane_nn *nn, const char *path,
 		bo_release(nn, &ctx->sec_bo[i]);
 	}
 
+	/* Keep the host's role order separate from the firmware IO array.
+	 * An explicit port table can choose a different order in each direction. */
+	memset(&nn->bind, 0xff, sizeof(nn->bind));
+	for (i = 0; i < ctx->model.io_count; i++) {
+		const struct ane_m2_io *io = &ctx->model.io[i];
+
+		if (io->dir == 0)
+			nn->bind.src[inputs++] = io->buffer_id;
+		else if (io->dir == 1)
+			nn->bind.dst[outputs++] = io->buffer_id;
+	}
 	nn->m2 = ctx;
 	return 0;
 
@@ -2413,22 +2425,33 @@ int ane_m2_exec(struct ane_nn *nn)
 	return 0;
 }
 
-static struct ane_m2_io *nth_io(struct ane_m2_ctx *ctx, uint32_t dir,
-				uint32_t idx)
+static struct ane_m2_io *bound_io(struct ane_nn *nn, uint32_t dir, uint32_t idx)
 {
-	uint32_t seen = 0;
-	uint32_t i;
+	struct ane_m2_ctx *ctx = nn->m2;
+	uint32_t channel;
 
-	for (i = 0; i < ctx->model.io_count; i++) {
-		if (ctx->model.io[i].dir != dir) {
-			continue;
-		}
-		if (seen == idx) {
+	if (!ctx || idx >= TILE_COUNT)
+		return NULL;
+	channel = dir ? nn->bind.dst[idx] : nn->bind.src[idx];
+	for (uint32_t i = 0; i < ctx->model.io_count; i++)
+		if (ctx->model.io[i].dir == dir && ctx->model.io[i].buffer_id == channel)
 			return &ctx->model.io[i];
-		}
-		seen++;
-	}
 	return NULL;
+}
+
+/* Match the semantic port, including an explicit port table's caller order. */
+int ane_m2_tensor_port(struct ane_nn *nn, int input, uint32_t idx,
+		       uint32_t *channel, void **map, uint64_t *capacity)
+{
+	struct ane_m2_ctx *ctx = nn->m2;
+	struct ane_m2_io *io = bound_io(nn, input ? 0 : 1, idx);
+
+	if (!io || io->buffer_id >= TILE_COUNT)
+		return -EINVAL;
+	*channel = io->buffer_id;
+	*map = ctx->io_bo[io - ctx->model.io].map;
+	*capacity = io->size;
+	return 0;
 }
 
 int ane_m2_send(struct ane_nn *nn, const void *from, uint32_t idx)
@@ -2436,7 +2459,7 @@ int ane_m2_send(struct ane_nn *nn, const void *from, uint32_t idx)
 	struct ane_m2_ctx *ctx = nn->m2;
 	struct ane_m2_io *io;
 
-	if (!ctx || !(io = nth_io(ctx, 0, idx))) {
+	if (!ctx || !(io = bound_io(nn, 0, idx))) {
 		return -EINVAL;
 	}
 	memcpy(ctx->io_bo[io - ctx->model.io].map, from, io->size);
@@ -2448,7 +2471,7 @@ int ane_m2_read(struct ane_nn *nn, void *to, uint32_t idx)
 	struct ane_m2_ctx *ctx = nn->m2;
 	struct ane_m2_io *io;
 
-	if (!ctx || !(io = nth_io(ctx, 1, idx))) {
+	if (!ctx || !(io = bound_io(nn, 1, idx))) {
 		return -EINVAL;
 	}
 	memcpy(to, ctx->io_bo[io - ctx->model.io].map, io->size);
@@ -2459,7 +2482,7 @@ uint64_t ane_m2_src_size(struct ane_nn *nn, uint32_t idx)
 {
 	struct ane_m2_io *io;
 
-	if (!nn->m2 || !(io = nth_io(nn->m2, 0, idx))) {
+	if (!nn->m2 || !(io = bound_io(nn, 0, idx))) {
 		return 0;
 	}
 	return io->size;
@@ -2469,7 +2492,7 @@ uint64_t ane_m2_dst_size(struct ane_nn *nn, uint32_t idx)
 {
 	struct ane_m2_io *io;
 
-	if (!nn->m2 || !(io = nth_io(nn->m2, 1, idx))) {
+	if (!nn->m2 || !(io = bound_io(nn, 1, idx))) {
 		return 0;
 	}
 	return io->size;
